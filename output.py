@@ -4,7 +4,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 from rich import print as rprint
-from typing import Generator, Sequence
+from typing import Generator, Iterable, Sequence
 import sys
 
 console = Console()
@@ -33,6 +33,22 @@ def print_asn_table(org: str, asns: Sequence, console: Console = console) -> Non
     for i, asn in enumerate(asns, 1):
         table.add_row(str(i), asn.value, asn.description or "-")
     console.print(table)
+
+# Drain an iterable into a list while showing a live spinner + count on stderr
+def collect_with_spinner(items: Iterable, description: str) -> list:
+    collected = []
+    with Progress(
+        SpinnerColumn(),
+        "[progress.description]{task.description}",
+        TimeElapsedColumn(),
+        console=Console(stderr=True),
+        transient=True,
+    ) as progress:
+        task = progress.add_task(description, total=None)
+        for item in items:
+            collected.append(item)
+            progress.update(task, description=f"{description} ({len(collected):,} networks)")
+    return collected
 
 # Show a table of matching locations (objects with .code, .kind, .name)
 def print_location_table(query: str, locations: Sequence, console: Console = console) -> None:

@@ -3,8 +3,10 @@ import argparse
 import sys
 from sources.cidr import expand_cidrs, estimate_count
 from sources.asn import search_asns, get_cidrs_for_asns, ASNLookupError
-from sources.geo import search_locations, filter_by_location, get_cidrs_for_country, GeoTarget, GeoError
-from output import write_ips, preflight_check, print_asn_table, prompt_asn_selection, print_location_table
+from sources.geo import (search_locations, filter_by_location, get_cidrs_for_country,
+                         networks_for_target, GeoTarget, GeoError)
+from output import (write_ips, preflight_check, print_asn_table, prompt_asn_selection,
+                    print_location_table, collect_with_spinner)
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -128,17 +130,23 @@ def main():
     if args.cidr:
         cidrs.extend(args.cidr)
 
-    # --geo with no other source: enumerate the country's IP ranges
+    # --geo with no other source: build the IP ranges from the location.
+    # A region is resolved by scanning the local GeoLite2 db; a whole country
+    # uses RIPE's registry allocation (one fast call).
     if geo and not has_explicit_source:
-        print(f"[geo] Fetching IPv4 ranges for {geo.name} "
-              f"({geo.country_code})...", file=sys.stderr)
         try:
-            country_cidrs = get_cidrs_for_country(geo.country_code)
+            if geo.subdivision:
+                geo_cidrs = collect_with_spinner(
+                    networks_for_target(geo), f"[geo] Scanning GeoLite2 for {geo.code}")
+            else:
+                print(f"[geo] Fetching IPv4 ranges for {geo.name} "
+                      f"({geo.country_code})...", file=sys.stderr)
+                geo_cidrs = get_cidrs_for_country(geo.country_code)
         except GeoError as e:
             print(f"[error] {e}", file=sys.stderr)
             sys.exit(1)
-        print(f"[geo]   -> {len(country_cidrs)} prefixes", file=sys.stderr)
-        cidrs.extend(country_cidrs)
+        print(f"[geo]   -> {len(geo_cidrs)} networks", file=sys.stderr)
+        cidrs.extend(geo_cidrs)
 
     # Don't write to stdout if we estimate >1M ips
     estimated = estimate_count(cidrs)
@@ -149,9 +157,9 @@ def main():
     # Build the IP pipeline
     ips = expand_cidrs(cidrs)
 
-    # Filter by geo. As a country source, no filter is needed unless a region
-    # was given; as a filter on another source, always match the target.
-    if geo and (has_explicit_source or geo.subdivision):
+    # When --geo filters another source, match each IP against the target.
+    # (As a standalone source it's already restricted to the location above.)
+    if geo and has_explicit_source:
         ips = filter_by_location(ips, geo)
 
     # Write output

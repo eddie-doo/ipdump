@@ -1,4 +1,5 @@
 requests>=2.31
 rich>=13.0
 geoip2>=4.6
+maxminddb>=2.0
 pycountry>=22.0
