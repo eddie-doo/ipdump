@@ -1,12 +1,18 @@
 # output.py
-from rich.progress import Progress, SpinnerColumn, TimeElapsedColumn, BarColumn, TaskProgressColumn
+from rich.progress import Progress, SpinnerColumn, TimeElapsedColumn, BarColumn, ProgressColumn
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 from rich import print as rprint
 from typing import Generator, Sequence
 import sys
 
 console = Console()
+
+# Live count of IPs written so far (total is unknown, so a percentage is useless)
+class IPCountColumn(ProgressColumn):
+    def render(self, task) -> Text:
+        return Text(f"{int(task.completed):,} IPs", style="green")
 
 WARN_THRESHOLD = 1_000_000  # warn if estimated output exceeds 1M IPs
 
@@ -94,7 +100,7 @@ def write_ips(ips: Generator[str, None, None], output_path: str | None) -> int:
             SpinnerColumn(),
             "[progress.description]{task.description}",
             BarColumn(),
-            TaskProgressColumn(),
+            IPCountColumn(),
             TimeElapsedColumn(),
             console=Console(stderr=True),  # progress bar on stderr so stdout stays clean for piping
         ) as progress:
