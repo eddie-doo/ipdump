@@ -1,0 +1,118 @@
+# output.py
+from rich.progress import Progress, SpinnerColumn, TimeElapsedColumn, BarColumn, TaskProgressColumn
+from rich.console import Console
+from rich.table import Table
+from rich import print as rprint
+from typing import Generator, Sequence
+import sys
+
+console = Console()
+
+WARN_THRESHOLD = 1_000_000  # warn if estimated output exceeds 1M IPs
+
+# Format a large number into a human readable string
+def _fmt(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+# Render a table of matching ASNs so the user can see what a search captured.
+# `asns` is a sequence of objects with `.value` and `.description` (sources.asn.ASN).
+def print_asn_table(org: str, asns: Sequence, console: Console = console) -> None:
+    table = Table(title=f"ASNs matching '{org}'  ({len(asns)} found)", title_justify="left")
+    table.add_column("#", style="dim", justify="right")
+    table.add_column("ASN", style="bold cyan", no_wrap=True)
+    table.add_column("Description", style="white")
+    for i, asn in enumerate(asns, 1):
+        table.add_row(str(i), asn.value, asn.description or "—")
+    console.print(table)
+
+
+# Parse an interactive selection string into 0-based indices.
+# Accepts "1,3 5", ranges like "1-4", "all", or blank (-> empty / cancel).
+def _parse_selection(raw: str, n: int) -> list[int]:
+    raw = raw.strip().lower()
+    if not raw:
+        return []
+    if raw == "all":
+        return list(range(n))
+    selected: set[int] = set()
+    for part in raw.replace(",", " ").split():
+        if "-" in part:
+            lo, _, hi = part.partition("-")
+            try:
+                lo_i, hi_i = int(lo), int(hi)
+            except ValueError:
+                continue
+            for k in range(lo_i, hi_i + 1):
+                if 1 <= k <= n:
+                    selected.add(k - 1)
+        else:
+            try:
+                k = int(part)
+            except ValueError:
+                continue
+            if 1 <= k <= n:
+                selected.add(k - 1)
+    return sorted(selected)
+
+
+# Show matching ASNs and prompt the user to pick which to enumerate.
+# Returns the selected ASN value strings (empty list means "cancel").
+# All UI goes to stderr so stdout stays clean for piping.
+def prompt_asn_selection(org: str, asns: Sequence) -> list[str]:
+    err = Console(stderr=True)
+    print_asn_table(org, asns, console=err)
+    err.print("[dim]Enter numbers (e.g. 1,3 or 1-4), 'all', or blank to cancel.[/dim]")
+    err.print("Select ASNs to enumerate: ", end="")
+    try:
+        raw = input()
+    except EOFError:
+        raw = ""
+    indices = _parse_selection(raw, len(asns))
+    return [asns[i].value for i in indices]
+
+
+# Warn the user if estimated count is large, prompt to confirm if no output file
+def preflight_check(estimated: int, output_path: str | None) -> bool:
+    if estimated == 0:
+        return True
+    rprint(f"[bold cyan][*][/bold cyan] Estimated output: [bold]{_fmt(estimated)}[/bold] IPs")
+    if estimated >= WARN_THRESHOLD and output_path is None:
+        rprint(f"[bold yellow][!][/bold yellow] That's a large result and no [bold]--output[/bold] file was specified.")
+        rprint(f"[bold yellow][!][/bold yellow] Printing to stdout may be very slow or unusable.")
+        confirm = input("    Continue anyway? [y/N] ").strip().lower()
+        return confirm == "y"
+    return True
+
+# Write a stream of IPs to a file or stdout, with a rich progress display
+def write_ips(ips: Generator[str, None, None], output_path: str | None) -> int:
+    dest = open(output_path, "w") if output_path else sys.stdout
+
+    count = 0
+    try:
+        with Progress(
+            SpinnerColumn(),
+            "[progress.description]{task.description}",
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+            console=Console(stderr=True),  # progress bar on stderr so stdout stays clean for piping
+        ) as progress:
+            task = progress.add_task("[cyan]Writing IPs...", total=None)
+            for ip in ips:
+                dest.write(ip + "\n")
+                count += 1
+                progress.advance(task)
+    finally:
+        if output_path:
+            dest.close()
+
+    if output_path:
+        rprint(f"[bold green][✓][/bold green] Done — [bold]{_fmt(count)}[/bold] IPs written to '[cyan]{output_path}[/cyan]'")
+    else:
+        rprint(f"[bold green][✓][/bold green] Done — [bold]{_fmt(count)}[/bold] IPs written to stdout", file=sys.stderr)
+
+    return count
