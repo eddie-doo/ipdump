@@ -34,6 +34,16 @@ def print_asn_table(org: str, asns: Sequence, console: Console = console) -> Non
         table.add_row(str(i), asn.value, asn.description or "-")
     console.print(table)
 
+# Show a table of matching locations (objects with .code, .kind, .name)
+def print_location_table(query: str, locations: Sequence, console: Console = console) -> None:
+    table = Table(title=f"Locations matching '{query}'  ({len(locations)} found)", title_justify="left")
+    table.add_column("Code", style="bold cyan", no_wrap=True)
+    table.add_column("Type", style="dim")
+    table.add_column("Name", style="white")
+    for loc in locations:
+        table.add_row(loc.code, loc.kind, loc.name)
+    console.print(table)
+
 
 # Parse a selection into 0-based indices: "1,3 5", ranges "1-4", "all", or blank
 def _parse_selection(raw: str, n: int) -> list[int]:

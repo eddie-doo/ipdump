@@ -4,13 +4,13 @@ import requests
 import geoip2.database
 import geoip2.errors
 import pycountry
-from typing import Generator, Iterable, Optional
+from typing import Generator, Iterable, NamedTuple
 
 DB_PATH = "data/GeoLite2-City.mmdb"
 RIPE_BASE = "https://stat.ripe.net/data"
 APP_ID = "ipdump"
 
-# Raised when the GeoLite2 db or RIPE country list isn't available
+# Raised when the GeoLite2 db, RIPE country list, or a geo code is bad
 class GeoError(Exception):
     pass
 
@@ -29,75 +29,73 @@ def _get_reader() -> geoip2.database.Reader:
             )
     return _reader
 
-# All location labels for an IP (city, regions, country name + ISO), lowercased
-def _location_labels(ip: str) -> set[str]:
+# A country or region identified by an ISO code
+class Location(NamedTuple):
+    code: str   # "US" or "US-IL"
+    name: str   # "United States" or "Illinois, United States"
+    kind: str   # "country" or "region"
+
+def _country_name(alpha2: str) -> str:
+    country = pycountry.countries.get(alpha_2=alpha2)
+    return country.name if country else alpha2
+
+# Search ISO countries and regions by name or code, e.g. "illinois" -> US-IL
+def search_locations(query: str) -> list[Location]:
+    q = query.strip().lower()
+    if not q:
+        return []
+
+    countries = []
+    for c in pycountry.countries:
+        names = [c.name, getattr(c, "official_name", ""), getattr(c, "common_name", "")]
+        if q in (c.alpha_2.lower(), c.alpha_3.lower()) or any(q in (n or "").lower() for n in names):
+            countries.append(Location(c.alpha_2, c.name, "country"))
+
+    regions = []
+    for s in pycountry.subdivisions:
+        if q in s.code.lower() or q in s.name.lower():
+            regions.append(Location(s.code, f"{s.name}, {_country_name(s.country_code)}", "region"))
+
+    countries.sort(key=lambda l: l.code)
+    regions.sort(key=lambda l: l.code)
+    return countries + regions
+
+# A parsed --geo code: a country, optionally narrowed to one region
+class GeoTarget:
+    def __init__(self, code: str):
+        self.raw = code
+        text = code.strip().upper()
+        if "-" in text:
+            sub = pycountry.subdivisions.get(code=text)
+            if not sub:
+                raise GeoError(f"Unknown region code '{code}'. Use --list-geo to search.")
+            self.country_code = sub.country_code
+            self.subdivision = text.split("-", 1)[1]
+            self.name = f"{sub.name}, {_country_name(sub.country_code)}"
+        else:
+            country = (pycountry.countries.get(alpha_2=text)
+                       or pycountry.countries.get(alpha_3=text))
+            if not country:
+                raise GeoError(f"Unknown country code '{code}'. Use --list-geo to search.")
+            self.country_code = country.alpha_2
+            self.subdivision = None
+            self.name = country.name
+
+# Keep only IPs matching the target country (and region, if set)
+def filter_by_location(ips: Iterable[str], target: GeoTarget) -> Generator[str, None, None]:
     reader = _get_reader()
-    try:
-        record = reader.city(ip)
-    except geoip2.errors.AddressNotFoundError:
-        return set()
-
-    labels: set[str] = set()
-    if record.city.name:
-        labels.add(record.city.name.lower())
-    for sub in record.subdivisions:
-        if sub.name:
-            labels.add(sub.name.lower())
-        if sub.iso_code:
-            labels.add(sub.iso_code.lower())
-    if record.country.name:
-        labels.add(record.country.name.lower())
-    if record.country.iso_code:
-        labels.add(record.country.iso_code.lower())
-    return labels
-
-# Keep only IPs whose location matches every term (city/region/country)
-def filter_by_geo(ips: Iterable[str], terms) -> Generator[str, None, None]:
-    if isinstance(terms, str):
-        terms = [terms]
-    terms = [t.strip().lower() for t in terms if t and t.strip()]
-    if not terms:
-        yield from ips
-        return
-
     for ip in ips:
-        labels = _location_labels(ip)
-        if all(term in labels for term in terms):
-            yield ip
-
-# Common non-ISO aliases people actually type
-_COUNTRY_ALIASES = {"uk": "GB", "uae": "AE"}
-
-# Resolve a country name or ISO code to (alpha_2, name), or (None, None).
-# Strict on purpose: a region like "British Columbia" must not match a country.
-def resolve_country(token: str) -> tuple[Optional[str], Optional[str]]:
-    token = (token or "").strip()
-    if not token:
-        return None, None
-
-    alias = _COUNTRY_ALIASES.get(token.lower())
-    if alias:
-        token = alias
-
-    # ISO alpha-2 ("US") or alpha-3 ("USA")
-    if len(token) in (2, 3):
-        country = (pycountry.countries.get(alpha_2=token.upper())
-                   or pycountry.countries.get(alpha_3=token.upper()))
-        if country:
-            return country.alpha_2, country.name
-
-    # Exact name match, case-insensitive (name / official / common)
-    low = token.lower()
-    for country in pycountry.countries:
-        names = {country.name.lower()}
-        for attr in ("official_name", "common_name"):
-            value = getattr(country, attr, None)
-            if value:
-                names.add(value.lower())
-        if low in names:
-            return country.alpha_2, country.name
-
-    return None, None
+        try:
+            record = reader.city(ip)
+        except geoip2.errors.AddressNotFoundError:
+            continue
+        if record.country.iso_code != target.country_code:
+            continue
+        if target.subdivision and not any(
+            (s.iso_code or "").upper() == target.subdivision for s in record.subdivisions
+        ):
+            continue
+        yield ip
 
 # RIPE returns CIDRs and occasionally a.b.c.d-e.f.g.h ranges; convert ranges to CIDRs
 def _normalize_prefixes(entries: Iterable[str]) -> list[str]:
@@ -131,24 +129,3 @@ def get_cidrs_for_country(country_code: str) -> list[str]:
     data = response.json()
     ipv4 = data.get("data", {}).get("resources", {}).get("ipv4", [])
     return _normalize_prefixes(ipv4)
-
-# A parsed --geo value like "Chicago, Illinois, US". If the last part is a
-# country it becomes country_code/country_name and sub_terms holds the rest.
-class GeoQuery:
-    def __init__(self, raw: str):
-        self.raw = raw
-        self.parts = [p.strip() for p in raw.split(",") if p.strip()]
-        self.country_code = None
-        self.country_name = None
-        self.sub_terms = list(self.parts)
-
-        if self.parts:
-            code, name = resolve_country(self.parts[-1])
-            if code:
-                self.country_code = code
-                self.country_name = name
-                self.sub_terms = self.parts[:-1]
-
-    @property
-    def all_terms(self) -> list[str]:
-        return self.parts

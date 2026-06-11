@@ -3,8 +3,8 @@ import argparse
 import sys
 from sources.cidr import expand_cidrs, estimate_count
 from sources.asn import search_asns, get_cidrs_for_asns, ASNLookupError
-from sources.geo import filter_by_geo, GeoQuery, get_cidrs_for_country, GeoError
-from output import write_ips, preflight_check, print_asn_table, prompt_asn_selection
+from sources.geo import search_locations, filter_by_location, get_cidrs_for_country, GeoTarget, GeoError
+from output import write_ips, preflight_check, print_asn_table, prompt_asn_selection, print_location_table
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -27,14 +27,17 @@ def build_parser() -> argparse.ArgumentParser:
     discovery.add_argument("--list-asns", metavar="ORG",
         help="Search for ASNs by organization name, print the matches, and exit. "
              "Use this to find ASNs to pass to --asn.")
+    discovery.add_argument("--list-geo", metavar="QUERY",
+        help="Search for country/region codes by name, print the matches, and exit. "
+             "Use this to find codes to pass to --geo.")
 
     # Location (source and/or filter)
     filters = parser.add_argument_group("location")
-    filters.add_argument("--geo", metavar="LOCATION",
-        help="Location as 'City, Region, Country' (most to least specific), e.g. "
-             "'Canada', 'Illinois, US', 'Chicago, Illinois, US'. With no other "
-             "source, the country is enumerated and finer parts filter it. "
-             "Combined with --asn/--org/--cidr, it just filters those IPs.")
+    filters.add_argument("--geo", metavar="CODE",
+        help="ISO country or region code, e.g. 'US', 'CA', 'US-IL', 'CA-BC'. With no "
+             "other source the country is enumerated and a region code filters it. "
+             "Combined with --asn/--org/--cidr, it just filters those IPs. "
+             "Use --list-geo to find codes.")
 
     # Output
     output = parser.add_argument_group("output")
@@ -57,13 +60,26 @@ def main():
         print_asn_table(args.list_asns, asns)
         sys.exit(0)
 
+    # Discovery mode: search location codes, print them, and exit.
+    if args.list_geo:
+        locations = search_locations(args.list_geo)
+        if not locations:
+            print(f"[error] No locations found for '{args.list_geo}'", file=sys.stderr)
+            sys.exit(1)
+        print_location_table(args.list_geo, locations)
+        sys.exit(0)
+
     # Must provide at least one source (--geo can also act as a source)
     if not args.cidr and not args.org and not args.asn and not args.geo:
         parser.print_help()
         sys.exit(1)
 
     has_explicit_source = bool(args.cidr or args.org or args.asn)
-    geo = GeoQuery(args.geo) if args.geo else None
+    try:
+        geo = GeoTarget(args.geo) if args.geo else None
+    except GeoError as e:
+        print(f"[error] {e}", file=sys.stderr)
+        sys.exit(1)
 
     cidrs = []
 
@@ -110,12 +126,7 @@ def main():
 
     # --geo with no other source: enumerate the country's IP ranges
     if geo and not has_explicit_source:
-        if not geo.country_code:
-            print(f"[error] '--geo {args.geo}' has no recognizable country to "
-                  f"enumerate. End the location with a country, e.g. "
-                  f"'--geo \"Chicago, US\"'.", file=sys.stderr)
-            sys.exit(1)
-        print(f"[geo] Fetching IPv4 ranges for {geo.country_name} "
+        print(f"[geo] Fetching IPv4 ranges for {geo.name} "
               f"({geo.country_code})...", file=sys.stderr)
         try:
             country_cidrs = get_cidrs_for_country(geo.country_code)
@@ -134,12 +145,10 @@ def main():
     # Build the IP pipeline
     ips = expand_cidrs(cidrs)
 
-    # Filter by geo. As a source, the country is already applied so only the
-    # finer parts filter; as a filter on another source, match every part.
-    if geo:
-        terms = geo.all_terms if has_explicit_source else geo.sub_terms
-        if terms:
-            ips = filter_by_geo(ips, terms)
+    # Filter by geo. As a country source, no filter is needed unless a region
+    # was given; as a filter on another source, always match the target.
+    if geo and (has_explicit_source or geo.subdivision):
+        ips = filter_by_location(ips, geo)
 
     # Write output
     try:
