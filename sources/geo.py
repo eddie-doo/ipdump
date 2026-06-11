@@ -123,9 +123,9 @@ def get_cidrs_for_country(country_code: str) -> list[str]:
     try:
         response = requests.get(url, params=params, timeout=20)
         response.raise_for_status()
-    except requests.RequestException as e:
+        data = response.json()
+    except (requests.RequestException, ValueError) as e:
         raise GeoError(f"Failed to fetch country IP ranges for '{country_code}': {e}")
 
-    data = response.json()
     ipv4 = data.get("data", {}).get("resources", {}).get("ipv4", [])
     return _normalize_prefixes(ipv4)

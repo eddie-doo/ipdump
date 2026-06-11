@@ -118,7 +118,11 @@ def main():
 
     # Resolve chosen ASNs to CIDR prefixes via RIPE BGP data
     if asn_values:
-        cidrs.extend(get_cidrs_for_asns(asn_values))
+        try:
+            cidrs.extend(get_cidrs_for_asns(asn_values))
+        except ASNLookupError as e:
+            print(f"[error] {e}", file=sys.stderr)
+            sys.exit(1)
 
     # Collect CIDRs from --cidr flags
     if args.cidr:

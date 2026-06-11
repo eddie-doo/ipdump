@@ -15,15 +15,20 @@ class ASN(NamedTuple):
     value: str
     description: str
 
+# GET a RIPE Stat data call, raising ASNLookupError on any request failure
+def _ripe_get(url: str, resource: str) -> dict:
+    params = {"sourceapp": APP_ID, "resource": resource}
+    try:
+        response = requests.get(url, params=params, timeout=10)
+        response.raise_for_status()  # raises on 4xx/5xx
+        return response.json()
+    except (requests.RequestException, ValueError) as e:
+        raise ASNLookupError(f"RIPE request failed for '{resource}': {e}")
+
 # Search RIPE Stat for an org name, returning matching ASNs with descriptions
 def search_asns(org_name: str) -> list[ASN]:
     url = f"{RIPE_BASE}/searchcomplete/data.json"
-    params = {"sourceapp": APP_ID, "resource": org_name}
-
-    response = requests.get(url, params=params, timeout=10)
-    response.raise_for_status()  # raises on 4xx/5xx
-
-    data = response.json()
+    data = _ripe_get(url, org_name)
     categories = data.get("data", {}).get("categories", [])
 
     asns = []
@@ -43,12 +48,7 @@ def search_asns(org_name: str) -> list[ASN]:
 # All announced IPv4 prefixes for an ASN string like "AS13335"
 def _get_prefixes_for_asn(asn: str) -> list[str]:
     url = f"{RIPE_BASE}/announced-prefixes/data.json"
-    params = {"sourceapp": APP_ID, "resource": asn}
-
-    response = requests.get(url, params=params, timeout=10)
-    response.raise_for_status()
-
-    data = response.json()
+    data = _ripe_get(url, asn)
     prefixes_raw = data.get("data", {}).get("prefixes", [])
 
     # Filter IPv4 only - IPv6 prefixes contain ":"
