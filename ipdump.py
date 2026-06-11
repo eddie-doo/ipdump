@@ -3,7 +3,7 @@ import argparse
 import sys
 from sources.cidr import expand_cidrs, estimate_count
 from sources.asn import search_asns, get_cidrs_for_asns, ASNLookupError
-from sources.geo import filter_by_geo
+from sources.geo import filter_by_geo, GeoQuery, get_cidrs_for_country, GeoError
 from output import write_ips, preflight_check, print_asn_table, prompt_asn_selection
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,10 +28,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Search for ASNs by organization name, print the matches, and exit. "
              "Use this to find ASNs to pass to --asn.")
 
-    # Filters
-    filters = parser.add_argument_group("filters")
+    # Location (source and/or filter)
+    filters = parser.add_argument_group("location")
     filters.add_argument("--geo", metavar="LOCATION",
-        help="Filter IPs by location, e.g. 'Chicago', 'Illinois', 'United States'.")
+        help="Location as 'City, Region, Country' (most to least specific), e.g. "
+             "'Canada', 'Illinois, US', 'Chicago, Illinois, US'. With no other "
+             "source, the country is enumerated and finer parts filter it. "
+             "Combined with --asn/--org/--cidr, it just filters those IPs.")
 
     # Output
     output = parser.add_argument_group("output")
@@ -54,14 +57,17 @@ def main():
         print_asn_table(args.list_asns, asns)
         sys.exit(0)
 
-    # Must provide at least one source
-    if not args.cidr and not args.org and not args.asn:
+    # Must provide at least one source (--geo can also act as a source)
+    if not args.cidr and not args.org and not args.asn and not args.geo:
         parser.print_help()
         sys.exit(1)
 
+    has_explicit_source = bool(args.cidr or args.org or args.asn)
+    geo = GeoQuery(args.geo) if args.geo else None
+
     cidrs = []
 
-    # Collect the ASNs to enumerate, preserving order and de-duplicating.
+    # Collect ASNs to enumerate, order-preserving and de-duplicated
     asn_values: list[str] = []
 
     def _add_asn(value: str) -> None:
@@ -73,7 +79,7 @@ def main():
         for value in args.asn:
             _add_asn(value)
 
-    # --org lookup: pick interactively on a TTY, else enumerate all matches.
+    # --org: pick interactively on a TTY, else enumerate all matches
     if args.org:
         try:
             matches = search_asns(args.org)
@@ -94,13 +100,30 @@ def main():
             for asn in matches:
                 _add_asn(asn.value)
 
-    # Resolve the chosen ASNs to CIDR prefixes via RIPE BGP data.
+    # Resolve chosen ASNs to CIDR prefixes via RIPE BGP data
     if asn_values:
         cidrs.extend(get_cidrs_for_asns(asn_values))
 
     # Collect CIDRs from --cidr flags
     if args.cidr:
         cidrs.extend(args.cidr)
+
+    # --geo with no other source: enumerate the country's IP ranges
+    if geo and not has_explicit_source:
+        if not geo.country_code:
+            print(f"[error] '--geo {args.geo}' has no recognizable country to "
+                  f"enumerate. End the location with a country, e.g. "
+                  f"'--geo \"Chicago, US\"'.", file=sys.stderr)
+            sys.exit(1)
+        print(f"[geo] Fetching IPv4 ranges for {geo.country_name} "
+              f"({geo.country_code})...", file=sys.stderr)
+        try:
+            country_cidrs = get_cidrs_for_country(geo.country_code)
+        except GeoError as e:
+            print(f"[error] {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"[geo]   -> {len(country_cidrs)} prefixes", file=sys.stderr)
+        cidrs.extend(country_cidrs)
 
     # Don't write to stdout if we estimate >1M ips
     estimated = estimate_count(cidrs)
@@ -111,12 +134,19 @@ def main():
     # Build the IP pipeline
     ips = expand_cidrs(cidrs)
 
-    # Optionally filter by geography
-    if args.geo:
-        ips = filter_by_geo(ips, args.geo)
+    # Filter by geo. As a source, the country is already applied so only the
+    # finer parts filter; as a filter on another source, match every part.
+    if geo:
+        terms = geo.all_terms if has_explicit_source else geo.sub_terms
+        if terms:
+            ips = filter_by_geo(ips, terms)
 
     # Write output
-    write_ips(ips, args.output)
+    try:
+        write_ips(ips, args.output)
+    except GeoError as e:
+        print(f"[error] {e}", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

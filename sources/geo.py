@@ -1,9 +1,18 @@
 # sources/geo.py
+import ipaddress
+import requests
 import geoip2.database
 import geoip2.errors
-from typing import Generator
+import pycountry
+from typing import Generator, Iterable, Optional
 
 DB_PATH = "data/GeoLite2-City.mmdb"
+RIPE_BASE = "https://stat.ripe.net/data"
+APP_ID = "ipdump"
+
+# Raised when the GeoLite2 db or RIPE country list isn't available
+class GeoError(Exception):
+    pass
 
 # Load the reader once at module level - opening it per-IP would be very slow
 _reader = None
@@ -14,28 +23,116 @@ def _get_reader() -> geoip2.database.Reader:
         try:
             _reader = geoip2.database.Reader(DB_PATH)
         except FileNotFoundError:
-            raise FileNotFoundError(
+            raise GeoError(
                 f"GeoLite2 database not found at '{DB_PATH}'. "
                 "Download it from maxmind.com and place it in the data/ directory."
             )
     return _reader
 
-# Return the city, subdivision, and country for an IP as a tuple
-def _get_location(ip: str) -> tuple[str, str, str]:
+# All location labels for an IP (city, regions, country name + ISO), lowercased
+def _location_labels(ip: str) -> set[str]:
     reader = _get_reader()
     try:
         record = reader.city(ip)
-        city = record.city.name or ""
-        region = record.subdivisions.most_specific.name or ""
-        country = record.country.name or ""
-        return city, region, country
     except geoip2.errors.AddressNotFoundError:
-        return "", "", ""
+        return set()
 
-# Filter an iterable of IP strings to only those matching a location query
-def filter_by_geo(ips: Generator[str, None, None], location: str) -> Generator[str, None, None]:
-    location_lower = location.lower()
+    labels: set[str] = set()
+    if record.city.name:
+        labels.add(record.city.name.lower())
+    for sub in record.subdivisions:
+        if sub.name:
+            labels.add(sub.name.lower())
+        if sub.iso_code:
+            labels.add(sub.iso_code.lower())
+    if record.country.name:
+        labels.add(record.country.name.lower())
+    if record.country.iso_code:
+        labels.add(record.country.iso_code.lower())
+    return labels
+
+# Keep only IPs whose location matches every term (city/region/country)
+def filter_by_geo(ips: Iterable[str], terms) -> Generator[str, None, None]:
+    if isinstance(terms, str):
+        terms = [terms]
+    terms = [t.strip().lower() for t in terms if t and t.strip()]
+    if not terms:
+        yield from ips
+        return
+
     for ip in ips:
-        city, region, country = _get_location(ip)
-        if location_lower in (city.lower(), region.lower(), country.lower()):
+        labels = _location_labels(ip)
+        if all(term in labels for term in terms):
             yield ip
+
+# Resolve a country name or ISO code to (alpha_2, name), or (None, None)
+def resolve_country(token: str) -> tuple[Optional[str], Optional[str]]:
+    token = (token or "").strip()
+    if not token:
+        return None, None
+    if len(token) == 2:
+        country = pycountry.countries.get(alpha_2=token.upper())
+        if country:
+            return country.alpha_2, country.name
+    # fuzzy enough for "USA", "United States", "Canada", etc.
+    try:
+        matches = pycountry.countries.search_fuzzy(token)
+    except LookupError:
+        matches = []
+    if matches:
+        return matches[0].alpha_2, matches[0].name
+    return None, None
+
+# RIPE returns CIDRs and occasionally a.b.c.d-e.f.g.h ranges; convert ranges to CIDRs
+def _normalize_prefixes(entries: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for entry in entries:
+        entry = entry.strip()
+        if "-" in entry:
+            start, _, end = entry.partition("-")
+            try:
+                for net in ipaddress.summarize_address_range(
+                    ipaddress.IPv4Address(start.strip()),
+                    ipaddress.IPv4Address(end.strip()),
+                ):
+                    out.append(str(net))
+            except ValueError:
+                continue
+        elif entry:
+            out.append(entry)
+    return out
+
+# All IPv4 prefixes registered to a country (ISO alpha-2 code)
+def get_cidrs_for_country(country_code: str) -> list[str]:
+    url = f"{RIPE_BASE}/country-resource-list/data.json"
+    params = {"sourceapp": APP_ID, "resource": country_code}
+    try:
+        response = requests.get(url, params=params, timeout=20)
+        response.raise_for_status()
+    except requests.RequestException as e:
+        raise GeoError(f"Failed to fetch country IP ranges for '{country_code}': {e}")
+
+    data = response.json()
+    ipv4 = data.get("data", {}).get("resources", {}).get("ipv4", [])
+    return _normalize_prefixes(ipv4)
+
+# A parsed --geo value like "Chicago, Illinois, US". If the last part is a
+# country it becomes country_code/country_name and sub_terms holds the rest.
+class GeoQuery:
+    def __init__(self, raw: str):
+        self.raw = raw
+        self.parts = [p.strip() for p in raw.split(",") if p.strip()]
+        self.country_code = None
+        self.country_name = None
+        self.sub_terms = list(self.parts)
+
+        if self.parts:
+            code, name = resolve_country(self.parts[-1])
+            if code:
+                self.country_code = code
+                self.country_name = name
+                self.sub_terms = self.parts[:-1]
+
+    @property
+    def all_terms(self) -> list[str]:
+        return self.parts

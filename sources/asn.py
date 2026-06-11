@@ -6,22 +6,17 @@ from typing import Generator, NamedTuple
 RIPE_BASE = "https://stat.ripe.net/data"
 APP_ID = "ipdump"  # identifies us to RIPE's API
 
+# Raised when RIPE Stat calls fail or return no useful data
 class ASNLookupError(Exception):
-    """Raised when RIPE Stat API calls fail or return no useful data."""
     pass
 
-
+# One ASN match, e.g. AS13335 / "CLOUDFLARENET - Cloudflare, Inc."
 class ASN(NamedTuple):
-    """A single ASN match from a search, e.g. AS13335 / 'CLOUDFLARENET - Cloudflare, Inc.'"""
-    value: str        # e.g. "AS13335"
-    description: str   # e.g. "CLOUDFLARENET - Cloudflare, Inc."
+    value: str
+    description: str
 
-
+# Search RIPE Stat for an org name, returning matching ASNs with descriptions
 def search_asns(org_name: str) -> list[ASN]:
-    """
-    Search RIPE Stat for an org name and return all matching ASNs, each with
-    its human-readable description so the caller can decide which to enumerate.
-    """
     url = f"{RIPE_BASE}/searchcomplete/data.json"
     params = {"sourceapp": APP_ID, "resource": org_name}
 
@@ -36,7 +31,7 @@ def search_asns(org_name: str) -> list[ASN]:
         if category.get("category") == "ASNs":
             for suggestion in category.get("suggestions", []):
                 asns.append(ASN(
-                    value=suggestion["value"],                  # e.g. "AS13335"
+                    value=suggestion["value"],
                     description=suggestion.get("description", ""),
                 ))
 
@@ -45,11 +40,8 @@ def search_asns(org_name: str) -> list[ASN]:
 
     return asns
 
-
+# All announced IPv4 prefixes for an ASN string like "AS13335"
 def _get_prefixes_for_asn(asn: str) -> list[str]:
-    """
-    Given an ASN string (e.g. "AS13335"), return all announced IPv4 prefixes.
-    """
     url = f"{RIPE_BASE}/announced-prefixes/data.json"
     params = {"sourceapp": APP_ID, "resource": asn}
 
@@ -59,7 +51,7 @@ def _get_prefixes_for_asn(asn: str) -> list[str]:
     data = response.json()
     prefixes_raw = data.get("data", {}).get("prefixes", [])
 
-    # Filter IPv4 only — IPv6 prefixes contain ":"
+    # Filter IPv4 only - IPv6 prefixes contain ":"
     prefixes = [
         entry["prefix"]
         for entry in prefixes_raw
@@ -68,25 +60,16 @@ def _get_prefixes_for_asn(asn: str) -> list[str]:
 
     return prefixes
 
-
+# Yield IPv4 CIDRs for an explicit list of ASNs (progress on stderr)
 def get_cidrs_for_asns(asns: list[str]) -> Generator[str, None, None]:
-    """
-    Yield all announced IPv4 CIDR blocks for an explicit list of ASNs.
-    Progress is logged to stderr so stdout stays clean for piping.
-    """
     for asn in asns:
         print(f"[asn] Fetching prefixes for {asn}...", file=sys.stderr)
         prefixes = _get_prefixes_for_asn(asn)
         print(f"[asn]   -> {len(prefixes)} IPv4 prefixes", file=sys.stderr)
         yield from prefixes
 
-
+# Yield IPv4 CIDRs across every ASN matching an org name
 def get_cidrs_for_org(org_name: str) -> Generator[str, None, None]:
-    """
-    Convenience interface: given an org name, yield all announced IPv4 CIDR
-    blocks across *every* matching ASN. Use search_asns() + get_cidrs_for_asns()
-    if you want to enumerate only a subset.
-    """
     print(f"[asn] Looking up ASNs for '{org_name}'...", file=sys.stderr)
     asns = search_asns(org_name)
     print(f"[asn] Found {len(asns)} ASN(s): {', '.join(a.value for a in asns)}", file=sys.stderr)

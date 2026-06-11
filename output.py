@@ -18,20 +18,18 @@ def _fmt(n: int) -> str:
         return f"{n / 1_000:.1f}K"
     return str(n)
 
-# Render a table of matching ASNs so the user can see what a search captured.
-# `asns` is a sequence of objects with `.value` and `.description` (sources.asn.ASN).
+# Show a table of matching ASNs (objects with .value and .description)
 def print_asn_table(org: str, asns: Sequence, console: Console = console) -> None:
     table = Table(title=f"ASNs matching '{org}'  ({len(asns)} found)", title_justify="left")
     table.add_column("#", style="dim", justify="right")
     table.add_column("ASN", style="bold cyan", no_wrap=True)
     table.add_column("Description", style="white")
     for i, asn in enumerate(asns, 1):
-        table.add_row(str(i), asn.value, asn.description or "—")
+        table.add_row(str(i), asn.value, asn.description or "-")
     console.print(table)
 
 
-# Parse an interactive selection string into 0-based indices.
-# Accepts "1,3 5", ranges like "1-4", "all", or blank (-> empty / cancel).
+# Parse a selection into 0-based indices: "1,3 5", ranges "1-4", "all", or blank
 def _parse_selection(raw: str, n: int) -> list[int]:
     raw = raw.strip().lower()
     if not raw:
@@ -59,9 +57,8 @@ def _parse_selection(raw: str, n: int) -> list[int]:
     return sorted(selected)
 
 
-# Show matching ASNs and prompt the user to pick which to enumerate.
-# Returns the selected ASN value strings (empty list means "cancel").
-# All UI goes to stderr so stdout stays clean for piping.
+# Show matching ASNs and prompt for which to enumerate, returning their values.
+# Empty list means cancel. UI goes to stderr so stdout stays clean for piping.
 def prompt_asn_selection(org: str, asns: Sequence) -> list[str]:
     err = Console(stderr=True)
     print_asn_table(org, asns, console=err)
