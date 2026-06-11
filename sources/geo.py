@@ -65,22 +65,38 @@ def filter_by_geo(ips: Iterable[str], terms) -> Generator[str, None, None]:
         if all(term in labels for term in terms):
             yield ip
 
-# Resolve a country name or ISO code to (alpha_2, name), or (None, None)
+# Common non-ISO aliases people actually type
+_COUNTRY_ALIASES = {"uk": "GB", "uae": "AE"}
+
+# Resolve a country name or ISO code to (alpha_2, name), or (None, None).
+# Strict on purpose: a region like "British Columbia" must not match a country.
 def resolve_country(token: str) -> tuple[Optional[str], Optional[str]]:
     token = (token or "").strip()
     if not token:
         return None, None
-    if len(token) == 2:
-        country = pycountry.countries.get(alpha_2=token.upper())
+
+    alias = _COUNTRY_ALIASES.get(token.lower())
+    if alias:
+        token = alias
+
+    # ISO alpha-2 ("US") or alpha-3 ("USA")
+    if len(token) in (2, 3):
+        country = (pycountry.countries.get(alpha_2=token.upper())
+                   or pycountry.countries.get(alpha_3=token.upper()))
         if country:
             return country.alpha_2, country.name
-    # fuzzy enough for "USA", "United States", "Canada", etc.
-    try:
-        matches = pycountry.countries.search_fuzzy(token)
-    except LookupError:
-        matches = []
-    if matches:
-        return matches[0].alpha_2, matches[0].name
+
+    # Exact name match, case-insensitive (name / official / common)
+    low = token.lower()
+    for country in pycountry.countries:
+        names = {country.name.lower()}
+        for attr in ("official_name", "common_name"):
+            value = getattr(country, attr, None)
+            if value:
+                names.add(value.lower())
+        if low in names:
+            return country.alpha_2, country.name
+
     return None, None
 
 # RIPE returns CIDRs and occasionally a.b.c.d-e.f.g.h ranges; convert ranges to CIDRs
